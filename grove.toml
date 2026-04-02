@@ -1,0 +1,19 @@
+[project]
+name = "argus"
+version = "0.1.0"
+entry = "src/main.sg"
+description = "A Sage program that audits any GitHub repository and files issues about what it finds."
+
+# GitHub MCP server — all agents share one connection via the pool
+[tools.Github]
+transport = "stdio"
+command = "npx"
+args = ["-y", "@modelcontextprotocol/server-github"]
+timeout_ms = 60000
+
+[tools.Github.env]
+GITHUB_PERSONAL_ACCESS_TOKEN = "$GITHUB_TOKEN"
+
+[persistence]
+backend = "sqlite"
+path = ".argus/state.db"
