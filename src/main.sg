@@ -1,13 +1,16 @@
-// Argus — a Sage program that reads any GitHub repository and files issues
+// Argus — a Sage program that audits any GitHub repository and files issues
 // about what it finds. Named after the hundred-eyed giant.
 //
 // Usage:
 //   GITHUB_TOKEN=... sage run .
 //
 // Argus fans out across the repository in parallel — one FileAnalyser agent
-// per batch of files, all sharing a single GitHub MCP connection. It remembers
-// which files it has already seen across runs, so repeated invocations only
-// analyse new or changed paths.
+// per batch of files. It remembers which files it has already seen across
+// runs, so repeated invocations only analyse new or changed paths.
+//
+// Configuration: edit the ArgusSupervisor children block below.
+// The `dirs` field should list actual source directories (not top-level dirs
+// that contain further subdirs), e.g. "crates/sage-cli/src,examples".
 //
 // Requires: GITHUB_TOKEN env var, Node.js (for npx)
 
@@ -22,12 +25,8 @@ tool Github {
 }
 
 // ---------------------------------------------------------------------------
-// RepoMapper — walks a directory and returns all file paths matching a filter
-//
-// GitHub's get_file_contents returns a JSON array when given a directory path.
-// We use divine to extract file paths from that JSON, avoiding a JSON parser
-// dependency. For large repos with deep trees this agent recurses by calling
-// itself for each subdirectory it finds.
+// RepoMapper — lists matching files in a single directory (non-recursive).
+// For deep repos, specify leaf source directories in the `dirs` config.
 // ---------------------------------------------------------------------------
 
 agent RepoMapper {
@@ -37,43 +36,15 @@ agent RepoMapper {
     repo: String
     path: String
     extensions: String   // comma-separated, e.g. "rs,sg,toml"
-    max_depth: Int
-    current_depth: Int
 
     on start {
-        if self.current_depth > self.max_depth {
-            yield("");
-        } else {
-            let raw = try Github.get_file_contents(self.owner, self.repo, self.path);
+        let raw = try Github.get_file_contents(self.owner, self.repo, self.path);
 
-            // Extract files and subdirectories from the directory listing JSON
-            let file_paths = try divine(
-                "Given this GitHub API directory listing JSON, extract the paths of all FILE entries (not directories) whose name ends with one of these extensions: {self.extensions}. Return ONLY a newline-separated list of paths. If there are no matching files return an empty string. JSON: {raw}"
-            );
+        let file_paths = try divine(
+            "Given this GitHub API directory listing JSON, extract the paths of all FILE entries whose name ends with one of these extensions: {self.extensions}. Return ONLY a newline-separated list of paths, one per line. If none match, return an empty string. JSON: {raw}"
+        );
 
-            let sub_dirs = try divine(
-                "Given this GitHub API directory listing JSON, extract the paths of all DIRECTORY entries (type=dir). Return ONLY a newline-separated list of directory paths. If there are none return an empty string. JSON: {raw}"
-            );
-
-            // Recurse into subdirectories (parallel)
-            let dir_list = filter(lines(trim(sub_dirs)), |d| str_len(trim(d)) > 0);
-            let sub_mappers = map(dir_list, |dir| summon RepoMapper {
-                owner: self.owner,
-                repo: self.repo,
-                path: trim(dir),
-                extensions: self.extensions,
-                max_depth: self.max_depth,
-                current_depth: self.current_depth + 1
-            });
-
-            // Collect results from subdirectory mappers
-            let sub_paths = map(sub_mappers, |m| catch await m { "" });
-            let all_sub = join(sub_paths, "\n");
-
-            // Combine this directory's files with all subdirectory results
-            let combined = trim(file_paths) ++ "\n" ++ trim(all_sub);
-            yield(trim(combined));
-        }
+        yield(trim(file_paths));
     }
 
     on error(e) {
@@ -84,10 +55,6 @@ agent RepoMapper {
 
 // ---------------------------------------------------------------------------
 // FileAnalyser — reads a batch of files and finds issues worth filing
-//
-// Each instance handles a batch of file paths. It reads each file via the
-// GitHub MCP server and passes the collected content to divine for analysis.
-// Returns a JSON array of issue objects, or "[]" on failure.
 // ---------------------------------------------------------------------------
 
 agent FileAnalyser {
@@ -99,33 +66,31 @@ agent FileAnalyser {
     batch_id: Int
 
     on start {
-        let paths = filter(lines(self.file_paths), |p| str_len(trim(p)) > 0);
+        let paths = filter(
+            map(lines(self.file_paths), |p: String| trim(p)),
+            |p: String| str_len(p) > 0
+        );
 
         if len(paths) == 0 {
             yield("[]");
         } else {
             print("  [batch {self.batch_id}] analysing {len(paths)} file(s)...");
 
-            // Read all files in this batch, accumulating content
-            let contents = map(paths, |path| {
-                let raw = catch Github.get_file_contents(self.owner, self.repo, trim(path)) { "" };
+            let contents = [];
+            for path in paths {
+                let raw = Github.get_file_contents(self.owner, self.repo, path) catch { "" };
                 if str_len(trim(raw)) > 0 {
-                    "=== " ++ path ++ " ===\n" ++ raw
-                } else {
-                    ""
+                    contents = push(contents, "=== " ++ path ++ " ===\n" ++ raw);
                 }
-            });
+            }
 
-            let combined = join(filter(contents, |c| str_len(trim(c)) > 0), "\n\n");
-
-            if str_len(trim(combined)) == 0 {
+            if len(contents) == 0 {
                 yield("[]");
             } else {
-                // Truncate to avoid hitting LLM context limits on very large files
-                let truncated = str_truncate(combined, 80000);
+                let combined = str_slice(join(contents, "\n\n"), 0, 80000);
 
                 let findings = try divine(
-                    "You are a meticulous senior engineer reviewing source code. Analyse the following files and identify REAL, SPECIFIC issues: bugs, missing error handling, security vulnerabilities, significant performance problems, or incorrect logic. Do NOT report style nits, missing comments, or subjective preferences. Only report issues that a maintainer would genuinely want to fix. For each issue found, return a JSON array of objects with these fields: title (concise GitHub issue title, max 80 chars), body (markdown: describe the problem, quote the relevant code, explain the impact, suggest a fix), severity (one of: critical, high, medium), file_path (the file containing the issue). Return [] if no real issues are found. Files:\n\n{truncated}"
+                    "You are a meticulous senior engineer reviewing source code. Analyse the following files and identify REAL, SPECIFIC issues: bugs, missing error handling, security vulnerabilities, significant performance problems, or incorrect logic. Do NOT report style nits, missing comments, or subjective preferences. Only report issues a maintainer would genuinely want to fix.\n\nFor each issue found, return a JSON array with objects containing: title (concise GitHub issue title, max 80 chars), body (markdown: describe the problem, quote relevant code, explain the impact, suggest a fix), severity (critical/high/medium), file_path. Return [] if no real issues are found. Be specific — quote actual code.\n\nFiles:\n\n{combined}"
                 );
 
                 print("  [batch {self.batch_id}] done.");
@@ -163,8 +128,7 @@ agent IssueSentinel {
 }
 
 // ---------------------------------------------------------------------------
-// Triage — merges all findings, deduplicates against existing issues,
-// and returns the top N most impactful issues to file
+// Triage — merges all findings, deduplicates, picks the top N to file
 // ---------------------------------------------------------------------------
 
 agent Triage {
@@ -176,7 +140,7 @@ agent Triage {
         print("Triaging findings...");
 
         let top = try divine(
-            "You are a maintainer triaging bug reports. Given a list of new code findings and a list of existing open GitHub issues, select the {self.max_issues} most impactful new findings that are NOT already covered by an existing issue. Remove duplicate findings about the same problem. Prefer critical/high severity. For each selected issue, return a JSON array with: title (max 80 chars), body (well-formatted markdown with quoted code and a suggested fix), severity, file_path. Return [] if nothing worthy of filing remains.\n\nExisting open issues:\n{self.existing_issues_json}\n\nNew findings:\n{self.all_findings_json}"
+            "You are a maintainer triaging bug reports. Given new code findings and existing open GitHub issues, select the {self.max_issues} most impactful new findings NOT already covered by an existing issue. Remove duplicates. Prefer critical/high severity.\n\nFor each selected issue return a JSON array with: title (max 80 chars), body (well-formatted markdown with quoted code and a suggested fix), severity, file_path.\n\nReturn [] if nothing worthy remains.\n\nExisting open issues:\n{self.existing_issues_json}\n\nNew findings:\n{self.all_findings_json}"
         );
 
         yield(top);
@@ -201,11 +165,16 @@ agent IssueFiler {
     body: String
 
     on start {
-        let full_body = self.body ++ "\n\n---\n*Filed by [Argus](https://github.com/sagelang/argus) — a Sage program that reads its own kind.*";
-        let result = try Github.create_issue(self.owner, self.repo, self.title, full_body);
+        let footer = "\n\n---\n*Filed by [Argus](https://github.com/sagelang/argus) — a Sage program that reads its own kind.*";
+        let result = try Github.create_issue(
+            self.owner,
+            self.repo,
+            self.title,
+            self.body ++ footer
+        );
 
         let url = try divine(
-            "Extract the HTML URL of the created issue from this GitHub API response JSON. Return only the URL, nothing else. JSON: {result}"
+            "Extract the HTML URL from this GitHub create-issue API response JSON. Return only the URL, nothing else. JSON: {result}"
         );
 
         print("  Filed: {url}");
@@ -220,9 +189,6 @@ agent IssueFiler {
 
 // ---------------------------------------------------------------------------
 // Argus — the main coordinator
-//
-// Persistent state lets Argus skip files it has already reviewed, so each
-// run only analyses what has changed or been added since the last run.
 // ---------------------------------------------------------------------------
 
 agent Argus {
@@ -230,11 +196,10 @@ agent Argus {
 
     owner: String
     repo: String
-    dirs: String          // comma-separated directories to scan, e.g. "src,crates"
-    extensions: String    // comma-separated file extensions, e.g. "rs,sg"
-    batch_size: Int       // files per FileAnalyser agent (5–10 is a good range)
-    max_issues: Int       // cap on issues to file per run
-    max_depth: Int        // max directory recursion depth
+    dirs: String        // comma-separated source dirs, e.g. "crates/sage-cli/src,examples"
+    extensions: String  // comma-separated file extensions, e.g. "rs,sg"
+    batch_size: Int     // files per FileAnalyser agent
+    max_issues: Int     // cap on issues to file per run
 
     on waking {
         let prev = len(self.analysed_paths.get());
@@ -243,79 +208,90 @@ agent Argus {
 
     on start {
         print("");
-        print("╔══════════════════════════════════════╗");
-        print("║  Argus — {self.owner}/{self.repo}");
-        print("╚══════════════════════════════════════╝");
+        print("=== Argus: {self.owner}/{self.repo} ===");
         print("");
 
-        // ── Phase 1: Discover files ──────────────────────────────────────────
+        // Phase 1: Discover files ------------------------------------------------
 
         print("Phase 1: Mapping repository...");
 
-        let dir_list = filter(split(self.dirs, ","), |d| str_len(trim(d)) > 0);
-        let mappers = map(dir_list, |dir| summon RepoMapper {
-            owner: self.owner,
-            repo: self.repo,
-            path: trim(dir),
-            extensions: self.extensions,
-            max_depth: self.max_depth,
-            current_depth: 0
-        });
+        let dir_list = filter(
+            map(split(self.dirs, ","), |d: String| trim(d)),
+            |d: String| str_len(d) > 0
+        );
 
-        let path_chunks = map(mappers, |m| catch await m { "" });
+        // Spawn one RepoMapper per directory in parallel
+        let mappers = [];
+        for dir in dir_list {
+            let m = summon RepoMapper {
+                owner: self.owner,
+                repo: self.repo,
+                path: dir,
+                extensions: self.extensions
+            };
+            mappers = push(mappers, m);
+        }
+
+        let path_chunks = [];
+        for m in mappers {
+            let result = (await m) catch { "" };
+            path_chunks = push(path_chunks, result);
+        }
+
+        // Collect, deduplicate, strip blanks
         let all_paths_raw = join(path_chunks, "\n");
-
-        // Deduplicate, strip blanks, filter out already-analysed paths
         let all_paths = unique(filter(
-            map(lines(all_paths_raw), |p| trim(p)),
-            |p| str_len(p) > 0
+            map(lines(all_paths_raw), |p: String| trim(p)),
+            |p: String| str_len(p) > 0
         ));
 
+        // Skip files we've already analysed
+        let total_count = len(all_paths);
         let prev_analysed = self.analysed_paths.get();
-        let new_paths = filter(all_paths, |p| !list_contains(prev_analysed, p));
+        let new_paths = filter(all_paths, |p: String| !list_contains(prev_analysed, p));
+        let new_count = len(new_paths);
 
-        print("Found {len(all_paths)} total path(s), {len(new_paths)} new since last run.");
+        print("Found {total_count} total path(s), {new_count} new since last run.");
 
-        if len(new_paths) == 0 {
+        if new_count == 0 {
             print("");
             print("Nothing new to analyse. Push some code and run again.");
             yield("nothing-new");
         } else {
 
-            // ── Phase 2: Analyse in parallel batches ──────────────────────────
+            // Phase 2: Parallel batch analysis -----------------------------------
 
             print("");
-            print("Phase 2: Analysing {len(new_paths)} file(s) in batches of {self.batch_size}...");
+            print("Phase 2: Analysing {new_count} file(s) in batches of {self.batch_size}...");
 
             let batches = chunk(new_paths, self.batch_size);
-            let analysers = map(
-                enumerate(batches),
-                |(i, batch)| summon FileAnalyser {
+
+            let analysers = [];
+            let batch_id = 0;
+            for batch in batches {
+                let a = summon FileAnalyser {
                     owner: self.owner,
                     repo: self.repo,
                     file_paths: join(batch, "\n"),
-                    batch_id: i
-                }
-            );
+                    batch_id: batch_id
+                };
+                analysers = push(analysers, a);
+                batch_id = batch_id + 1;
+            }
 
-            // All analysers are now running concurrently.
-            // Collect their findings — catch failures gracefully.
-            let findings_list = map(analysers, |a| catch await a { "[]" });
-
-            // Merge all JSON arrays into one via divine
-            let all_findings = reduce(
-                findings_list,
-                "[]",
-                |acc, chunk| {
-                    catch divine("Merge these two JSON arrays into one, return only the JSON array: " ++ acc ++ " and " ++ chunk) {
-                        acc
-                    }
+            let all_findings = "[]";
+            for a in analysers {
+                let chunk_result = (await a) catch { "[]" };
+                if chunk_result != "[]" && str_len(trim(chunk_result)) > 0 {
+                    all_findings = divine(
+                        "Merge these two JSON arrays into one. Return only the merged JSON array, no other text. Array 1: {all_findings} Array 2: {chunk_result}"
+                    ) catch { all_findings };
                 }
-            );
+            }
 
             print("");
 
-            // ── Phase 3: Check existing issues and triage ─────────────────────
+            // Phase 3: Dedup against existing issues -----------------------------
 
             print("Phase 3: Deduplicating against existing issues...");
 
@@ -323,43 +299,53 @@ agent Argus {
                 owner: self.owner,
                 repo: self.repo
             };
-            let existing = catch await sentinel { "[]" };
+            let existing = (await sentinel) catch { "[]" };
 
             let triage = summon Triage {
                 all_findings_json: all_findings,
                 existing_issues_json: existing,
                 max_issues: self.max_issues
             };
-            let top_issues_json = catch await triage { "[]" };
+            let top_issues_json = (await triage) catch { "[]" };
 
-            // ── Phase 4: File issues in parallel ──────────────────────────────
+            // Phase 4: File issues in parallel -----------------------------------
 
             print("");
             print("Phase 4: Filing issues...");
 
-            // Use divine to extract individual issues from the JSON array
-            let issues_tsv = catch divine(
-                "Given this JSON array of issue objects, output each issue as a line: TITLE<TAB>BODY (replace any literal tabs in body with spaces). Output only these lines, no other text. If the array is empty output the word NONE. JSON: " ++ top_issues_json
-            ) { "NONE" };
+            let issues_lines_raw = divine(
+                "Given this JSON array of issue objects, output each issue on one line formatted as: TITLE|||BODY where ||| is the separator. Replace any ||| inside the title or body with ---. Output only these lines. If the array is empty output the word NONE. JSON: {top_issues_json}"
+            ) catch { "NONE" };
 
-            if issues_tsv == "NONE" || str_len(trim(issues_tsv)) == 0 {
-                print("No new issues to file after deduplication.");
+            if issues_lines_raw == "NONE" || str_len(trim(issues_lines_raw)) == 0 {
+                print("No new issues to file after deduplication. Good codebase!");
             } else {
-                let issue_lines = filter(lines(issues_tsv), |l| str_contains(l, "\t"));
-                let filers = map(issue_lines, |line| {
-                    let parts = split(line, "\t");
-                    summon IssueFiler {
-                        owner: self.owner,
-                        repo: self.repo,
-                        title: trim(get(parts, 0) ?? "Untitled"),
-                        body: trim(get(parts, 1) ?? "")
-                    }
-                });
-
-                let filed_urls = filter(
-                    map(filers, |f| catch await f { "error" }),
-                    |url| url != "error"
+                let issue_lines = filter(
+                    lines(issues_lines_raw),
+                    |l: String| str_contains(l, "|||")
                 );
+
+                let filers = [];
+                for line in issue_lines {
+                    let parts = split(line, "|||");
+                    if len(parts) >= 2 {
+                        let f = summon IssueFiler {
+                            owner: self.owner,
+                            repo: self.repo,
+                            title: trim(unwrap_or(get(parts, 0), "")),
+                            body: trim(unwrap_or(get(parts, 1), ""))
+                        };
+                        filers = push(filers, f);
+                    }
+                }
+
+                let filed_urls = [];
+                for f in filers {
+                    let url = (await f) catch { "error" };
+                    if url != "error" {
+                        filed_urls = push(filed_urls, url);
+                    }
+                }
 
                 print("");
                 print("Filed {len(filed_urls)} issue(s):");
@@ -368,13 +354,13 @@ agent Argus {
                 }
             }
 
-            // ── Persist progress ──────────────────────────────────────────────
-
-            self.analysed_paths.set(concat(prev_analysed, new_paths));
+            // Persist progress
+            let already_seen = self.analysed_paths.get();
+            self.analysed_paths.set(concat(already_seen, new_paths));
 
             print("");
-            print("Done. {len(new_paths)} file(s) analysed, state saved.");
-            print("Run again to pick up any new files.");
+            print("Done. {new_count} file(s) analysed, state saved.");
+            print("Run again to pick up new files.");
             yield("done");
         }
     }
@@ -390,15 +376,28 @@ agent Argus {
 }
 
 // ---------------------------------------------------------------------------
-// Entry point — point at any public GitHub repo
+// Supervisor — keeps Argus alive and provides initial configuration.
+// Edit the field values below to target a different repository.
 // ---------------------------------------------------------------------------
 
-run Argus {
-    owner: "sagelang",
-    repo: "sage",
-    dirs: "crates,examples",
-    extensions: "rs,sg",
-    batch_size: 8,
-    max_issues: 5,
-    max_depth: 4
-};
+supervisor ArgusRunner {
+    strategy: OneForOne
+
+    children {
+        Argus {
+            restart: Transient
+            owner: "sagelang"
+            repo: "sage"
+            dirs: "crates/sage-cli/src,crates/sage-runtime/src,crates/sage-codegen/src,crates/sage-parser/src,crates/sage-mcp/src,examples"
+            extensions: "rs,sg"
+            batch_size: 8
+            max_issues: 5
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+run ArgusRunner;
